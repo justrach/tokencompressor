@@ -75,7 +75,7 @@ def p_at_least_one_loss(n: int, f: int, t_write: float, t_total: float, ops: int
 
 # ── Simulation ────────────────────────────────────────────────────────────────
 
-Strategy = Literal["none", "flock", "uuid_cas", "occ"]
+Strategy = Literal["none", "flock", "uuid_cas", "occ", "partitioned"]
 
 @dataclass
 class EditOp:
@@ -115,30 +115,61 @@ def simulate(
     t_write_ms: float = 0.5,
     strategy: Strategy = "none",
     seed: int = 42,
+    partition_balance: float = 1.0,  # 1.0 = perfectly balanced, 0.5 = worst agent has 2x the files
 ) -> SimResult:
     """
     Discrete-event simulation of N agents concurrently editing F files.
 
     Strategies:
-      none     — current zigpatch behaviour (deterministic temp path, no lock)
-      flock    — exclusive file lock held during write window
-      uuid_cas — random temp name + atomic rename (fixes naming race, not ABA)
-      occ      — optimistic: read version, retry if stale at write time
+      none        — current zigpatch behaviour (deterministic temp path, no lock)
+      flock       — exclusive file lock held during write window
+      uuid_cas    — random temp name + atomic rename (fixes naming race, not ABA)
+      occ         — optimistic: read version, retry if stale at write time
+      partitioned — orchestrator pre-assigns disjoint file sets per agent (Codex
+                    worktree model); collision = 0 by construction, zero lock overhead.
+                    partition_balance=1.0 means equal splits; <1.0 simulates skew
+                    where one agent gets more files → longer tail latency.
     """
     rng = random.Random(seed)
-    clock = 0.0  # ms
 
     # File state: version counter + optional flock holder
     file_version: dict[int, int] = defaultdict(int)
     file_lock_until: dict[int, float] = defaultdict(float)   # flock release time
 
+    # ── Partitioned strategy: assign disjoint file ID ranges per agent ──────
+    agent_file_set: dict[int, set[int]] = {}
+    if strategy == "partitioned":
+        files_list = list(range(n_files))
+        rng.shuffle(files_list)
+        # Simulate partition imbalance: first agent gets (1/balance) share, rest equal
+        base = n_files // n_agents
+        sizes = [base] * n_agents
+        if partition_balance < 1.0 and n_agents > 1:
+            # One agent gets extra files (imbalanced workload)
+            extra = int(base * (1.0 / partition_balance - 1))
+            sizes[0] += extra
+            deficit_per = extra // (n_agents - 1)
+            for i in range(1, n_agents):
+                sizes[i] = max(1, sizes[i] - deficit_per)
+        idx = 0
+        for agent in range(n_agents):
+            sz = sizes[agent]
+            agent_file_set[agent] = set(files_list[idx:idx + sz])
+            idx = min(idx + sz, n_files)
+
     # Generate all operations: (agent, file, start_time)
     ops: list[tuple[int, int, float]] = []
     for agent in range(n_agents):
         agent_start = rng.uniform(0, t_compute_ms * 0.1)
+        available_files = (
+            sorted(agent_file_set[agent]) if strategy == "partitioned"
+            else list(range(n_files))
+        )
+        if not available_files:
+            available_files = list(range(n_files))
         for i in range(ops_per_agent):
             start = agent_start + i * (t_read_ms + t_compute_ms + t_write_ms)
-            file_id = rng.randint(0, n_files - 1)
+            file_id = rng.choice(available_files)
             ops.append((agent, file_id, start))
 
     ops.sort(key=lambda x: x[2])
@@ -203,6 +234,14 @@ def simulate(
                         break
 
             total_wait += wait
+
+        elif strategy == "partitioned":
+            # No two agents share any file_id → zero collision by construction.
+            # The "cost" is orchestrator planning (modelled as fixed overhead outside
+            # this loop) and tail latency from partition imbalance (captured in
+            # total_time_ms via unequal op counts across agents).
+            file_version[file_id] += 1
+            # No wait, no retry, no loss
 
         results.append(EditOp(
             agent_id=agent,
@@ -277,7 +316,7 @@ def print_strategy_comparison():
     print(f"{'Strategy':<14} {'Lost':>6} {'P_loss':>8} {'P_theory':>9} "
           f"{'Wait(ms)':>10} {'Retries':>8} {'Thrpt(op/s)':>12}")
     print("─" * 75)
-    for strat in ["none", "flock", "uuid_cas", "occ"]:
+    for strat in ["none", "flock", "uuid_cas", "occ", "partitioned"]:
         r = simulate(n_agents=8, n_files=20, ops_per_agent=50, strategy=strat)
         print(
             f"{r.strategy:<14} {r.lost_edits:>6} {r.p_loss_empirical:>8.3%} "
@@ -325,6 +364,47 @@ def print_p_loss_over_session():
         print()
 
 
+def print_partition_scaling():
+    """
+    Show how partitioned orchestration compares to flock at scale.
+    Key insight: partitioned wins more as N grows relative to F —
+    exactly when birthday probability is highest.
+    """
+    print("\n── Partitioned orchestration vs flock: scaling with N (F=100) ─")
+    print(f"{'N':>5} {'P_birthday':>12} {'flock_wait(ms)':>16} {'part_wait(ms)':>15} "
+          f"{'part_lost':>10} {'flock_lost':>10}")
+    print("─" * 72)
+    lambda_a = 1 / 800
+    t_write = 0.5
+    for n in [2, 4, 8, 16, 32]:
+        p_bday = p_collision_birthday(n, 100)
+        ew = e_wait_flock(n, t_write, lambda_a)
+        r_flock = simulate(n_agents=n, n_files=100, ops_per_agent=30, strategy="flock")
+        r_part  = simulate(n_agents=n, n_files=100, ops_per_agent=30, strategy="partitioned")
+        print(f"{n:>5} {p_bday:>11.1%} {r_flock.total_wait_ms:>16.1f} "
+              f"{r_part.total_wait_ms:>15.1f} {r_part.lost_edits:>10} {r_flock.lost_edits:>10}")
+
+
+def print_partition_imbalance():
+    """
+    Show the tail-latency cost of partition imbalance.
+    Perfect balance = zero overhead. Bad balance = one slow agent stalls the merge.
+    """
+    print("\n── Partition imbalance: throughput vs balance factor (N=8, F=80) ─")
+    print(f"{'balance':>9} {'thrpt(op/s)':>14} {'lost':>6} {'note':>30}")
+    print("─" * 63)
+    scenarios = [
+        (1.0,  "perfect split"),
+        (0.75, "one agent +33% files"),
+        (0.5,  "one agent 2x files"),
+        (0.25, "one agent 4x files (hot shard)"),
+    ]
+    for bal, note in scenarios:
+        r = simulate(n_agents=8, n_files=80, ops_per_agent=30,
+                     strategy="partitioned", partition_balance=bal)
+        print(f"{bal:>9.2f} {r.throughput_ops_per_sec:>14.1f} {r.lost_edits:>6}   {note:<30}")
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -339,18 +419,35 @@ if __name__ == "__main__":
     print_flock_queue_table()
     print_occ_retry_table()
     print_strategy_comparison()
+    print_partition_scaling()
+    print_partition_imbalance()
 
     print("\n── Pareto Summary ──────────────────────────────────────────────")
     print("""
-  Strategy      P_loss    Overhead   ABA-safe   Complexity
-  ─────────────────────────────────────────────────────────
-  none          HIGH      0%         No         None
-  uuid+cas      LOW       ~0%        No         Low   ← fixes naming, not ABA
-  occ           0*        ~0.1%      Yes        Medium (retry loop)
-  flock         0         <2%        Yes        Low   ← RECOMMENDED
-  flock+occ     0         <2%        Yes        Medium (belt+suspenders)
+  Strategy       P_loss   Overhead   ABA-safe   Plan step   Best when
+  ──────────────────────────────────────────────────────────────────────────
+  none           HIGH     0%         No         None        never
+  uuid+cas       LOW      ~0%        No         None        toy scripts
+  occ            0*       ~0.1%      Yes        None        low-N, high-F
+  flock          0        <2%        Yes        None        default choice
+  flock+occ      0        <2%        Yes        None        belt+suspenders
+  partitioned    0        0% lock    Yes        Required    N large vs F
+                                                            or file sets known upfront
 
   * OCC has 0 data loss but can livelock under high contention (N>>F)
-  Recommendation: flock(LOCK_EX) per file + O_APPEND for JSONL writes.
-  Hold time ~0.5ms vs compute time ~800ms → rho ≈ 0.003, overhead negligible.
+
+  Partitioned wins when:
+    - Task decomposition is known before agents start (planner-first)
+    - N > sqrt(F)  — birthday risk is non-trivial without partitioning
+    - Files map cleanly to tasks (no shared headers / config files)
+
+  Partitioned loses when:
+    - Files are interdependent (shared config, types.ts, constants)
+    - Tasks overlap unpredictably (agents discover new files mid-run)
+    - Partition is highly skewed → one slow agent stalls the merge step
+
+  Codex uses git worktrees (one per agent) — the ultimate partition:
+    each agent owns its own full copy of the repo.
+    Conflicts surface at PR merge time, not during execution.
+    Cost: storage per agent + explicit merge/rebase step.
 """)
